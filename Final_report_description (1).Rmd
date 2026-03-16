@@ -1,0 +1,421 @@
+---
+title: "STA 141A: Final Report"
+author:  Mason Ying
+output: html_document
+---
+
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+set.seed(3)
+library(tidyverse)
+library(dplyr)
+library(ISLR)         # for Default dataset
+library(rpart)        # decision trees
+library(rpart.plot)   # tree plotting
+library(randomForest) # random forest
+library(pROC)
+library(usmap)
+```
+
+## Abstract
+
+U.S. wildfires are a significant environmental issue throughout the nation, with numerous wildfires throughout history causing disastrous damage to ecosystems and communities as a result of their impact. This report aims to create a predictive model of notable wildfires above 300 acres on a monthly basis for each state using a simplified historical wildfire dataset. We first did preprocessing to create binary variables to determine if a fire was notable by our standards, then converted the original dataset to only include said wildfires in order to conduct summary analysis. We found that around 1300 wildfires from around 42 states were notable, where most of the notable fires occurred in Western, Midwestern, and Southern States at a relative mean of 4921 acres, though some wildfires reached as high as 344000 acres in scope. For our models, we approached it using predictors of state, month of the year, and the exact year this wildfire occurred, composing a baseline logistic regression model and a comparative random forest model from these predictors to respect spatial-temporal structure. Upon fitting the data, our metrics found that our logistic regression model was a better fit at an AUC over time value of around 0.78, while our random forest model had an AUC over time value of 0.57, suggesting a decent and poor classification performance respectively. These findings suggest that simpler models may be more beneficial in providing predictions in wildfire incidence and management, providing help in determine times and regions that wildfires may occur more often. Not only that, our findings determined that the models used may need more predictors due to evidence of underfitting being likely due to data sparsity and how limiting the predictors were. 
+
+### 1. Introduction
+
+In this notebook, we attempt to develop a prediction model for the incidence and the location of notable wildfires in the United States. We use a simplified version of a Kaggle dataset of 1.88 notable wildfires in the United States ([link](https://www.kaggle.com/datasets/rtatman/188-million-us-wildfires/data)), comprising of 100,000 data points from the original dataset. From this simplified dataset, we will preprocess the data to create a final dataset to identify notable fires, construct spatial-temporal partitions as well as predictors for modeling, and provide interpretations for our findings as a result of a baseline and a secondary predictive model.
+
+### 2. Data Preprocessing
+
+We first convert the dataset into a tibble, as well as drop any missing values, alongside creating a new date and month variable to make the dataset easier to parse. We also create a binary variable "notable_fire", where:
+$$
+\texttt{notable_fire} =
+\begin{cases}
+1 & \text{if } \texttt{FIRE_SIZE} \ge 300 \\
+0 & \text{otherwise}
+\end{cases}
+$$
+We use the cutoff value of 300 acres, following the standard reporting cutoff of 300 acres for U.S. fire management agencies.
+
+
+```{r, echo = FALSE}
+wildfire <- read.csv("wildfires_sample_100k.csv")
+df_wildfire <- wildfire |>
+  as_tibble() |>
+  drop_na(FIRE_YEAR, DISCOVERY_DOY, FIRE_SIZE, STATE) |>
+  mutate(discovery_date = ymd(paste(FIRE_YEAR, 1, 1)) + days(DISCOVERY_DOY - 1),
+    month = month(discovery_date, label = TRUE)
+  )
+df_wildfire <- df_wildfire |>
+  mutate(notable_fire = if_else(FIRE_SIZE >= 300, 1, 0))
+start_date <- as.Date("1992-01-01")
+end_date <- max(df_wildfire$discovery_date)
+month_panel <- tibble(
+  discovery_date = seq(start_date, end_date, by = "month")) |>
+  mutate(
+    FIRE_YEAR = year(discovery_date),
+    month = month(discovery_date, label = TRUE, abbr = TRUE)
+  )
+```
+
+As such, our final dataset that contains only notable fires looks like this:
+```{r}
+notable_fires <- df_wildfire |>
+  filter(FIRE_SIZE >= 300)
+glimpse(notable_fires)
+```
+
+For the purposes of our modeling, we use for our predictors the "STATE", "month", "FIRE_YEAR" as our predictors. The reason why we chose these as our spatial-temporal units is due to scarcity. Not only that, our main model uses month and year as month provides more specific seasonal info while the year can pick up more long term trends. Through seeing the number of rows in our data, we note that 1381 wildfires fit our criterion of notable wildfires, and through checking where these fires were located:
+
+```{r}
+state_table <- notable_fires %>%
+  group_by(STATE) %>%
+  summarize(notable_state_fires = n()) %>%
+  arrange(desc(state_fires))
+head(state_table, 51)
+```
+
+We see that our notable wildfires take place within 42 states. Thus, using spatial units like region would make the data too sparse to analyze and accurately model predictions due to the massive range in distance, so partitioning by state would be better. From this, our summary statistics, binary-variable table by a year-month designation, and a location-size-date table of the first 20 wildfires as an example are as follows:
+
+```{r, echo=FALSE}
+monthly_fires <- df_wildfire |>
+  filter(FIRE_SIZE >= 300) |>
+  group_by(FIRE_YEAR, month) |>
+  summarize(
+    fire_occurred = 1,
+    .groups = "drop"
+  )
+wildfire_summary <- df_wildfire |>
+  filter(FIRE_SIZE >= 300) |>
+  summarize(
+    total_notable_fires = n(),
+    earliest_fire = min(discovery_date),
+    latest_fire = max(discovery_date),
+    min_fire_size = min(FIRE_SIZE),
+    mean_fire_size = mean(FIRE_SIZE),
+    median_fire_size = median(FIRE_SIZE),
+    max_fire_size = max(FIRE_SIZE)
+  )
+wildfire_summary
+fire_binary_table <- month_panel |>
+  left_join(monthly_fires, by = c("FIRE_YEAR", "month")) |>
+  mutate(
+    fire_occurred = replace_na(fire_occurred, 0)
+  ) |>
+  select(FIRE_YEAR, month, fire_occurred) |>
+  arrange(FIRE_YEAR, month)
+fire_binary_table
+notable_fire_table <- df_wildfire |>
+  filter(FIRE_SIZE >= 300) |> 
+  select(FIRE_YEAR, month, STATE, FIRE_SIZE, discovery_date) |>
+  arrange(FIRE_YEAR, month, STATE)
+head(notable_fire_table, 20)
+```
+
+We see from our summary table that from our 1000+ fires, the median fire size is 2577 acres alongside our mean fire size of 17386.94 acres. Both of these values make sense as seen from our example table, as a significant majority of notable wildfires do not exceed 10000 acres, however as seen from our maximum fire size being 344833 acres, there are some wildfires that are exceedingly large and thus increases the mean. We can also see from our binary-variable table, that our binary variable displays "1" often, being that notably for some years winter months like January and February are more commonly marked as "0". When comparing it to our example table, we can see that some of our wildfires occurred within the same year and month, such as August 1992 where 2 wildfires occurred in California, or in June 1992 where 3 wildfires in Idaho, Alaska, and Nevada occurred. While we will perform further analysis in later sections of this notebook, there does seem to be some correlation between month and region due to a majority of fires occurring within the same seasons overall, and a correlation between fires happening in the same year and month within the same region.
+
+### 3. Exploratory Data Analysis  
+
+To determine our best fitting models, we aim to use numerous plots to intuit info about our dataset. 
+```{r, echo = FALSE}
+state_table
+state_table_unchanged <- df_wildfire %>%
+  group_by(STATE) %>%
+  summarize(state_fires = n(), .groups = "drop") %>%
+  arrange(desc(state_fires))
+head(state_table_unchanged, 10)
+
+ggplot(head(state_table, 10), aes(x = STATE, y = state_fires)) +
+  geom_bar(stat = "identity", fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Top 10 Notable Wildfire Amounts by State",
+    x = "State",
+    y = "Number of Notable Fires"
+  )
+
+ggplot(head(state_table_unchanged, 10), aes(x = STATE, y = state_fires)) +
+  geom_bar(stat = "identity", fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Top 10 Total Wildfire Amounts by State",
+    x = "State",
+    y = "Number of Total Fires"
+  )
+```
+
+For our noting of notable wildfire amounts through the plot and table, we can see that a majority of the top 10 states are located within the Midwest or West Coast, with the exceptions being the Southern states of Texas and Florida. Checking this with the top 10 states for total wildfires in general, while there is similarly dominant states like Texas, Florida, and California that still show up; other states like South Carolina and New York, primarily East Coast region states show up, displaying a clear difference in the number of notable fires versus states that have more fires in general.
+
+To check for correlations in temporal units in year and month, we see the following:
+```{r, echo = FALSE}
+year_table <- notable_fires %>%
+  group_by(FIRE_YEAR) %>%
+  summarize(total_fires = n(), .groups = "drop") %>%
+  arrange(FIRE_YEAR)
+
+ggplot(year_table, aes(x = FIRE_YEAR, y = total_fires)) +
+  geom_line(color = "darkred") +
+  geom_point(color = "darkred") +
+  labs(
+    title = "Annual Notable Wildfires",
+    x = "Year",
+    y = "Number of Fires"
+  )
+
+year_table_unchanged <- df_wildfire %>%
+  group_by(FIRE_YEAR) %>%
+  summarize(total_fires = n(), .groups = "drop") %>%
+  arrange(FIRE_YEAR)
+
+ggplot(year_table_unchanged, aes(x = FIRE_YEAR, y = total_fires)) +
+  geom_line(color = "darkred") +
+  geom_point(color = "darkred") +
+  labs(
+    title = "Annual Total Wildfires Overall",
+    x = "Year",
+    y = "Number of Fires"
+  )
+```
+Checking between years, we see that there is a correlation when comparing to all non-notable fire observations, where spikes or falls within both graphs are usually seen in the other, with notable exceptions being 1996, and 2010-2012 having differences in shape. We can then infer that these spikes in number of fires is a possible sign for overall dry or more wildfire-risky years, and through that a pattern of higher years then lowering the next years fires possibly explained to most of the burnable land still recovering.
+
+```{r, echo=FALSE}
+month_table <- notable_fires %>%
+  group_by(month) %>%
+  summarize(total_fires = n(), .groups = "drop")
+
+ggplot(month_table, aes(x = month, y = total_fires, group = 1)) +
+  geom_line() +
+  geom_point() +
+  labs(
+    title = "Monthly Notable Wildfires",
+    x = "Month",
+    y = "Number of Fires"
+  )
+
+year_mean <- notable_fires %>%
+  group_by(FIRE_YEAR) %>%
+  summarize(mean_size = mean(FIRE_SIZE, na.rm = TRUE), .groups = "drop") %>%
+  arrange(FIRE_YEAR)
+
+ggplot(year_mean, aes(x = FIRE_YEAR, y = mean_size)) +
+  geom_line(color = "darkgreen") +
+  geom_point(color = "darkgreen") +
+  labs(
+    title = "Average Notable Wildfire Size by Year",
+    x = "Year",
+    y = "Average Fire Size (acres)"
+  )
+```
+
+Checking monthly patterns, we can see that there is a clear correlation in seasonality as remarked earlier in the first section of preprocessing. We note that winter and fall months have significantly lower notable wildfire amounts compared to summer and spring months, which makes sense due to the more commonly hotter and drier weather conditions in these seasons causing more wildfires. When checking average fire size by year, we can see that there isn't as a major correlation between total wildfires and average size, which makes sense as particularly devastating wildfires as seen in 2004 are not numerous in amount, thus a connection wouldn't be found. Our previous noting of spikes and valleys occurring is still seen, but with a notable year offset possibly due to the fire sizes being a result of the previously noted prior drier environments as a result of recovering environments.
+
+We then check spatial patterns:
+```{r, echo=FALSE}
+states <- map_data("state")
+ggplot() +
+  geom_polygon(data = states,
+               aes(x = long, y = lat, group = group),
+               fill = NA,
+               color = "black",
+               linewidth = 0.2) +
+  geom_point(data = notable_fires,
+             aes(x = LONGITUDE, y = LATITUDE),
+             size = 0.2,
+             alpha = 0.8,
+             color = "red")
+```
+We see that our previous noting of more wildfires occurring in the western regions of the U.S. is more apparent, as well as seeing the condensing or splitting of wildfire locations in each state. For one, California's fires do make sense to be more split up due to the more numerous forests located within the region. However, for states like Florida and Idaho, these states have swampland and valleys respectively, which impacts where fires can occur and thus their map points are more condensed as a result.
+
+To further check spatial patterns, we use a bubble plot to check median fire size with total fires for both only notable fires and all fires in our dataset:
+```{r, echo = FALSE}
+state_names <- data.frame(
+  STATE = state.abb,
+  region = tolower(state.name)
+)
+
+state_summary <- notable_fires %>%
+  group_by(STATE) %>%
+  summarize(
+    median_size = median(FIRE_SIZE, na.rm = TRUE),
+    total_fires = n(),
+    .groups = "drop"
+  ) %>%
+  left_join(state_names, by = "STATE")
+
+states_map <- map_data("state")
+state_centers <- states_map %>%
+  group_by(region) %>%
+  summarize(long = mean(range(long)), lat = mean(range(lat)), .groups = "drop")
+
+bubble_data <- state_summary %>%
+  left_join(state_centers, by = "region")
+
+ggplot() +
+  geom_polygon(
+    data = states_map,
+    aes(x = long, y = lat, group = group),
+    fill = "gray90",
+    color = "white"
+  ) +
+  geom_point(
+    data = bubble_data,
+    aes(x = long, y = lat, size = median_size, color = total_fires),
+    alpha = 0.7
+  ) +
+  scale_size_continuous(range = c(2, 12)) +
+  scale_color_viridis_c(option = "plasma") +
+  coord_fixed(1.3) +
+  theme_void() +
+  labs(
+    size = "Median Notable Wildfire Size (acres)",
+    color = "Total Fires",
+    title = "Notable Wildfires by State: Median Size vs Total Fires"
+  )
+
+state_summary_unchanged <- df_wildfire %>%
+  group_by(STATE) %>%
+  summarize(
+    median_size = median(FIRE_SIZE, na.rm = TRUE),
+    total_fires = n(),
+    .groups = "drop"
+  ) %>%
+  left_join(state_names, by = "STATE")
+
+bubble_data_unchanged <- state_summary_unchanged %>%
+  left_join(state_centers, by = "region")
+
+ggplot() +
+  geom_polygon(
+    data = states_map,
+    aes(x = long, y = lat, group = group),
+    fill = "gray90",
+    color = "white"
+  ) +
+  geom_point(
+    data = bubble_data_unchanged,
+    aes(x = long, y = lat, size = median_size, color = total_fires),
+    alpha = 0.7
+  ) +
+  scale_size_continuous(range = c(2, 12)) +
+  scale_color_viridis_c(option = "plasma") +
+  coord_fixed(1.3) +
+  theme_void() +
+  labs(
+    size = "Median Fire Size for All Wildfires (acres)",
+    color = "Total Fires",
+    title = "All Wildfires by State: Median Size vs Total Fires"
+  )
+
+```
+
+When checking these plots, we see that there are clear differences in our predictors when checking fire and non-fire observations. For one, we can see through the unfiltered dataset that a majority of the wildfires are within specific states like California, Texas, and Georgia, but they still more or less are found in the South. Yet, their median size is smaller comparatively to the rest, which makes sense as the other states having significantly lower amount of fires leads to having a higher median size due to less data. However, in our filtered dataset for notable wildfires, there is a more even median spread for all states, with now the West and Midwestern states having a relatively higher median size compared to the South. While California in the original dataset had the most fires but a relatively tiny median size, now it is Texas with the highest amount of fires but a small median size, inverting their positions.
+
+As such, we can then conclude out of our predictors, seasonality and state are the stronger of our 3 predictors, with year having less of an impact.
+
+### 4. Modeling
+
+We now make two models, one as a baseline and one as an improvement:
+
+1. **Baseline model: Logistic Regression Model** We use a logistic regression model as our baseline model, as:
+$$ \text{notable_fire} = \beta_0 + \beta_1 \, \text{STATE} + \beta_2 \, \text{month} + \beta_3 \, \text{FIRE_YEAR} +  \varepsilon $$
+
+```{r}
+baseline_model <- glm(notable_fire ~ STATE + month + FIRE_YEAR, data = df_wildfire, family = binomial)
+```
+
+From this model, we use our previous predictors of State, Month, Year from our original dataset to predict the likelihood of a notable fire. As this is meant to be a marker for performance for possible improvements, it is fine if this model does not completely fit or model predictions accurately.
+
+2. **Random Forest Model** For our secondary model for improvements, we use a random forest model as a way to improve our model's accuracy. Due to the nature of a tree being able to accommodate higher dimensional data, this ability of trees to help model the partitions more accurately with the numerous amounts of ways the variables can combine may lead to higher performance. As such, our random forest model is:
+```{r}
+rf_fit <- randomForest(
+  factor(notable_fire) ~ STATE + month + FIRE_YEAR,
+  data = df_wildfire,
+  ntree = 500,
+  mtry = 2,
+  importance = TRUE
+)
+rf_fit
+```
+   
+We note an estimated out-of-bag error rate of 1.4%, with a variable importance plot as follows:
+```{r, echo=FALSE}
+plot(rf_fit)
+legend("topright",
+       legend = c("OOB", "Class 0", "Class 1"),
+       col = c("black", "red", "green"),
+       lty = 1,
+       cex = 0.8)
+```
+
+As this plot displays our binary variable's classification error rate, the graph being a near-perfect line for both 0 and 1 displays a possibly greater fit.
+
+### 4. Model Fitting and Validation
+
+In order to test for how well our model truly fits, we use the test for AUC over time and ROCplot with an 80% train/test data split.
+```{r}
+df_wildfire <- df_wildfire %>%
+  arrange(FIRE_YEAR, month)
+n <- nrow(df_wildfire)
+split_idx <- floor(0.8 * n)
+train <- df_wildfire[1:split_idx, ]
+test  <- df_wildfire[(split_idx + 1):n, ]
+```
+
+For our logistic regression model, our AUC over time value and ROC plot is as follows:
+```{r, echo=FALSE}
+test <- test %>%
+  mutate(p_hat = predict(baseline_model, newdata = test, type = "response"))
+roc_obj <- roc(response = test$notable_fire, predictor = test$p_hat, quiet = TRUE)
+auc_val <- as.numeric(auc(roc_obj))
+auc_val
+roc_df <- tibble(
+  fpr = 1 - roc_obj$specificities,
+  tpr = roc_obj$sensitivities
+)
+ggplot(roc_df, aes(fpr, tpr)) +
+  geom_line(linewidth = 1) +
+  geom_abline(slope = 1, intercept = 0, linetype = 2) +
+  coord_equal() +
+  labs(title = paste0("Test ROC (AUC = ", round(auc_val, 3), ")"),
+       x = "False Positive Rate",
+       y = "True Positive Rate")
+```
+
+As we can see the AUC over time value is 0.7815791, which denotes a decently strong model for the logistic regression for classifying notable versus non-notable wildfires. We can also see from the ROC curve that it has a relatively moderate area under the curve, suggesting from both of these metrics that this model is moderate in its accuracy.
+
+Our AUC value and ROC plot is as follows:
+
+```{r, echo=FALSE}
+test <- test %>%
+  mutate(p_hat = predict(rf_fit, newdata = test, type = "prob")[, "1"])
+roc_obj <- roc(response = test$notable_fire, predictor = test$p_hat, quiet = TRUE)
+auc_val <- as.numeric(auc(roc_obj))
+auc_val
+roc_df <- tibble(
+  fpr = 1 - roc_obj$specificities,
+  tpr = roc_obj$sensitivities
+)
+ggplot(roc_df, aes(x = fpr, y = tpr)) +
+  geom_line(linewidth = 1, color = "darkgreen") +
+  geom_abline(slope = 1, intercept = 0, linetype = 2, color = "gray") +
+  coord_equal() +
+  labs(
+    title = paste0("Random Forest ROC (AUC = ", round(auc_val, 3), ")"),
+    x = "False Positive Rate",
+    y = "True Positive Rate"
+  )
+```
+
+For our random forest AUC over time value of 0.5672421 suggests that our model is not particularly good at distinguishing the data, more or less being just slightly better than random guessing. This is further solidified by the ROC curve plot, where the area under the curve is negligible which displays only barely slightly better performance than random guessing.
+
+Thus, from our findings, we determine that the logistic regression model is better in classification performance than the random forest model.
+
+### 5. Summary
+
+From our exploratory data analysis and our model performance, we have determined numerous insights regarding wildfire prediction. For one, due to the numerous factors regarding wildfire incidence, our model most likely underfit the data, where possibly using extra factors such as weather and reason the fire starting through the variable "STAT_CAUSE_DESCR" would have most likely helped more in predicting the data due to more factors to fit the data. While we did discover correlations between hotter seasonalities or months of the year in regards to wildfire discoveries as well as states with higher wildfire counts relative to the others, there was still some holes left in the interpretation for whether annual trends played a part due to the relatively weaker correlation between mean fire size per year and annual wildfire counts.
+
+In regards to our model, seemingly our logistic regression model is better at capturing classifications within the data. We can then determine that due to the good performance, most likely some improvements to the regression model would be to add more parameters, as it seems that when comparing to the random forest model, there was signs of underfitting within the data. This possibly suggests a simpler, more interpretable model might be better in giving predictive insights for wildfires, as opposed to larger and more complex models. For improving our secondary random forest model, due to the poor performance nearing equaling random guessing possible recourses would be testing other models like classification trees to check if there is a better fit. Most likely more variables would be needed for the random forest model to near the performance of the logistic regression model. 
+
+For prediction, we believe that the usage of our logistic regression model would provide a somewhat accurate predictive analysis in wildfire prevention, where if this model were able to be improved to nearly a AUC value of 1, there would be precedent in predicting a wildfire would occur through analytics, which would greatly help U.S. fire management agencies prevent disasterous wildfires from damaging environments or communities.
